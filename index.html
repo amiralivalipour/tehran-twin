@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>نمونه اولیه دوقلوی دیجیتال تهران</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@5.0.0/dist/maplibre-gl.css">
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@5.0.0/dist/maplibre-gl.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;font-family:Tahoma,sans-serif;background:#0f172a;color:#e2e8f0}
+body{display:flex;flex-direction:column}
+#map{flex:1;min-height:0}
+#info{padding:8px 10px;font-size:12px;line-height:1.8}
+#bar{padding:6px 8px calc(8px + env(safe-area-inset-bottom));display:flex;flex-wrap:wrap;gap:6px}
+input,button{font:inherit;font-size:13px;padding:9px;border-radius:8px;border:1px solid #475569;background:#1e293b;color:#e2e8f0}
+input{flex:1 1 100%}
+button{flex:1}
+.maplibregl-popup-content{color:#0f172a;white-space:pre-line;direction:rtl}
+</style>
+</head>
+<body>
+<div id="info"><div id="air">در حال دریافت کیفیت هوا…</div><div id="status">در حال بارگذاری نقشه…</div></div>
+<div id="map"></div>
+<div id="bar">
+<input id="q" placeholder="مثال: مسکونی بالای ۲۰ متر">
+<button id="search">جست‌وجو</button>
+<button id="source">منبع ارتفاع</button>
+<button id="csv">CSV</button>
+<button id="geo">GeoJSON</button>
+<button id="retry">دریافت دوباره</button>
+</div>
+<script>
+const LNG = 51.4150, LAT = 35.6961;
+const $ = id => document.getElementById(id);
+const fa = n => n.toLocaleString('fa-IR', { maximumFractionDigits: 1 });
+if (!window.maplibregl) $('status').textContent = 'کتابخانه نقشه بارگذاری نشد. اینترنت یا VPN را بررسی کنید.';
+const DEFAULT_H = { apartments: 15, residential: 12, house: 6, commercial: 18, office: 24, retail: 8, school: 10, hospital: 20 };
+const TYPES = { 'مسکونی': ['residential','apartments','house'], 'تجاری': ['commercial','retail'], 'اداری': ['office'], 'مدرسه': ['school'], 'دانشگاه': ['university'], 'بیمارستان': ['hospital'], 'مسجد': ['mosque'] };
+const HEIGHT_COLOR = ['step', ['get','h'], '#3b82f6', 20, '#06b6d4', 50, '#10b981', 100, '#f59e0b'];
+let buildings = [], bySource = false, loading = false;
+
+fetch(`https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${LAT}&longitude=${LNG}&current=pm2_5,pm10&timezone=auto`)
+  .then(r => r.json())
+  .then(d => { $('air').textContent = `PM2.5: ${fa(d.current.pm2_5)} | PM10: ${fa(d.current.pm10)} µg/m³ (مدل CAMS، نه ایستگاه)`; })
+  .catch(() => { $('air').textContent = 'داده کیفیت هوا دریافت نشد.'; });
+
+const map = new maplibregl.Map({ container: 'map', style: 'https://tiles.openfreemap.org/styles/liberty', center: [LNG, LAT], zoom: 15, pitch: 45, bearing: -20 });
+
+function heightOf(t) {
+  const h = parseFloat(t.height);
+  if (h > 0) return [h, 'height'];
+  const n = parseFloat(t['building:levels']);
+  if (n > 0) return [n * 3, 'levels'];
+  return [DEFAULT_H[t.building] || 10, 'assumed'];
+}
+
+async function overpass(query) {
+  for (const url of ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter']) {
+    try {
+      const r = await fetch(url, { method: 'POST', body: new URLSearchParams({ data: query }) });
+      if (r.ok) return await r.json();
+    } catch (e) { console.warn(e); }
+  }
+  throw new Error('Overpass');
+}
+
+async function loadBuildings() {
+  if (loading || !map.getSource('b')) return;
+  loading = true;
+  $('status').textContent = 'در حال دریافت ساختمان‌ها…';
+  try {
+    const data = await overpass(`[out:json][timeout:60];way["building"](around:800,${LAT},${LNG});out tags geom;`);
+    buildings = data.elements.filter(w => w.geometry && w.geometry.length > 3).map(w => {
+      const [h, src] = heightOf(w.tags);
+      return { type: 'Feature', id: w.id, properties: { ...w.tags, osm_id: w.id, h, src }, geometry: { type: 'Polygon', coordinates: [w.geometry.map(g => [g.lon, g.lat])] } };
+    });
+    map.getSource('b').setData({ type: 'FeatureCollection', features: buildings });
+    showSummary();
+  } catch (e) { $('status').textContent = 'دریافت داده ناموفق بود. «دریافت دوباره» را بزنید.'; }
+  loading = false;
+}
+
+function showSummary() {
+  const share = s => fa(buildings.filter(f => f.properties.src === s).length * 100 / (buildings.length || 1));
+  $('status').textContent = `${fa(buildings.length)} ساختمان | برچسب ارتفاع ${share('height')}٪ | تعداد طبقات ${share('levels')}٪ | فرضی ${share('assumed')}٪`;
+}
+
+map.on('load', () => {
+  map.addSource('b', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+  map.getStyle().layers.filter(l => l.type === 'fill-extrusion').forEach(l => map.setLayoutProperty(l.id, 'visibility', 'none'));
+  map.addLayer({ id: 'b', type: 'fill-extrusion', source: 'b', paint: { 'fill-extrusion-color': HEIGHT_COLOR, 'fill-extrusion-height': ['get','h'], 'fill-extrusion-opacity': 0.9 } });
+  map.on('click', 'b', e => {
+    const p = e.features[0].properties;
+    const note = { height: 'برچسب OSM', levels: 'طبقات × ۳', assumed: 'فرضی' }[p.src];
+    new maplibregl.Popup().setLngLat(e.lngLat).setText(`${p.name || 'ساختمان بدون نام'}\nارتفاع: ${fa(p.h)} متر (${note})\nکاربری: ${p.building}`).addTo(map);
+  });
+  loadBuildings();
+});
+
+$('search').onclick = () => {
+  if (!map.getLayer('b')) return;
+  const q = $('q').value.replace(/[۰-۹٠-٩]/g, d => d.charCodeAt(0) & 15);
+  const types = Object.keys(TYPES).filter(k => q.includes(k)).flatMap(k => TYPES[k]);
+  const m = q.match(/(\d+)\s*متر/);
+  const below = /کمتر|پایین|زیر/.test(q);
+  const filter = ['all'];
+  if (types.length) filter.push(['in', ['get','building'], ['literal', types]]);
+  if (m) filter.push([below ? '<=' : '>=', ['get','h'], +m[1]]);
+  if (q.trim() && filter.length === 1) { $('status').textContent = 'عبارت شناخته نشد.'; return; }
+  map.setFilter('b', filter.length > 1 ? filter : null);
+  if (filter.length === 1) return showSummary();
+  const count = buildings.filter(f => (!types.length || types.includes(f.properties.building)) && (!m || (below ? f.properties.h <= +m[1] : f.properties.h >= +m[1]))).length;
+  $('status').textContent = `${fa(count)} ساختمان یافت شد (برای حذف فیلتر، کادر را خالی و جست‌وجو کنید)`;
+};
+
+$('source').onclick = () => {
+  if (!map.getLayer('b')) return;
+  bySource = !bySource;
+  map.setPaintProperty('b', 'fill-extrusion-color', bySource ? ['match', ['get','src'], 'height', '#22c55e', 'levels', '#eab308', '#ef4444'] : HEIGHT_COLOR);
+  $('source').textContent = bySource ? 'رنگ بر اساس ارتفاع' : 'منبع ارتفاع';
+};
+
+function download(name, text) {
+  if (!buildings.length) return;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text]));
+  a.download = `${new Date().toISOString().slice(0, 10)}-${name}`;
+  a.click();
+}
+$('geo').onclick = () => download('buildings.geojson', JSON.stringify({ type: 'FeatureCollection', features: buildings }));
+$('csv').onclick = () => {
+  const cell = v => `"${String(v ?? '').replace(/^([=+@-])/, "'$1").replace(/"/g, '""')}"`;
+  const rows = buildings.map(f => { const p = f.properties; return [p.osm_id, p.building, p.name, p.height, p['building:levels'], p.h, p.src].map(cell).join(','); });
+  download('buildings.csv', '\uFEFFosm_id,building,name,height_tag,levels_tag,height_used,source\n' + rows.join('\n'));
+};
+$('retry').onclick = loadBuildings;
+</script>
+</body>
+</html>
